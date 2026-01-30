@@ -1,0 +1,146 @@
+{
+  "name": "WF-01-Lead-Classification-Engine",
+  "nodes": [
+    {
+      "id": "manual",
+      "name": "Manual Trigger",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [0, 300]
+    },
+    {
+      "id": "get_leads",
+      "name": "Get Pending Leads",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 2,
+      "position": [250, 300],
+      "parameters": {
+        "method": "GET",
+        "url": "http://127.0.0.1:8000/api/internal/leads?status=pending&limit=10",
+        "responseFormat": "json"
+      }
+    },
+    {
+      "id": "normalize",
+      "name": "Normalize Leads",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 1,
+      "position": [500, 300],
+      "parameters": {
+        "code": "const data = $json.data;\n\nif (!Array.isArray(data) || data.length === 0) {\n  return [];\n}\n\nreturn data.map(lead => ({ json: lead }));"
+      }
+    },
+    {
+      "id": "split",
+      "name": "Split In Batches",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 1,
+      "position": [750, 300],
+      "parameters": {
+        "batchSize": 1
+      }
+    },
+    {
+      "id": "lock",
+      "name": "Lock Lead",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 2,
+      "position": [1000, 300],
+      "parameters": {
+        "method": "POST",
+        "url": "={{`http://127.0.0.1:8000/api/internal/leads/${$json.id}/lock`}}",
+        "responseFormat": "json"
+      }
+    },
+    {
+      "id": "if_lock",
+      "name": "Lock Successful?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [1250, 300],
+      "parameters": {
+        "conditions": {
+          "number": [
+            {
+              "value1": "={{$json.rows_affected}}",
+              "operation": "equal",
+              "value2": 1
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "hard_rules",
+      "name": "Hard Rules Validation",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 1,
+      "position": [1500, 200],
+      "parameters": {
+        "code": "const lead = $json;\n\nlet hard_fail = false;\nlet reasons = [];\n\nif (!lead.email || !lead.telefono) {\n  hard_fail = true;\n  reasons.push('Contacto incompleto');\n}\n\nif (['Lote', 'Otro'].includes(lead.tipo_inmueble)) {\n  hard_fail = true;\n  reasons.push('Tipo de inmueble no aceptado');\n}\n\nif (!lead.tiene_ctl) {\n  hard_fail = true;\n  reasons.push('No cuenta con CTL');\n}\n\nreturn [{ json: { ...lead, hard_fail, reasons } }];"
+      }
+    },
+    {
+      "id": "scoring",
+      "name": "Deterministic Scoring",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 1,
+      "position": [1750, 200],
+      "parameters": {
+        "code": "const lead = $json;\nlet score = 0;\nlet breakdown = {};\n\nif (['Casa', 'Apartamento'].includes(lead.tipo_inmueble)) {\n  score += 20;\n  breakdown.tipo_inmueble = 20;\n}\n\nif (lead.tiene_hipoteca) {\n  score -= 25;\n  breakdown.tiene_hipoteca = -25;\n}\n\nif (lead.tiene_ctl && lead.pin_ctl) {\n  score += 20;\n  breakdown.ctl = 20;\n}\n\nif (['Bogotá', 'Medellín', 'Cali'].includes(lead.ciudad_inmueble)) {\n  score += 15;\n  breakdown.ciudad = 15;\n}\n\nreturn [{ json: { ...lead, score, score_breakdown: breakdown } }];"
+      }
+    },
+    {
+      "id": "final_decision",
+      "name": "Final Classification",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 1,
+      "position": [2000, 200],
+      "parameters": {
+        "code": "const lead = $json;\nlet classification = 'no_viable';\n\nif (!lead.hard_fail) {\n  if (lead.score >= 70) classification = 'altamente_viable';\n  else if (lead.score >= 40) classification = 'viable';\n}\n\nreturn [{ json: { ...lead, classification } }];"
+      }
+    },
+    {
+      "id": "update_db",
+      "name": "Update Lead DB",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 2,
+      "position": [2250, 200],
+      "parameters": {
+        "method": "PUT",
+        "url": "={{`http://127.0.0.1:8000/api/internal/leads/${$json.id}`}}",
+        "jsonParameters": true,
+        "bodyParametersJson": "={{JSON.stringify({ status: 'processed', classification: $json.classification, score: $json.score, reasons: $json.reasons || [], last_analyzed_at: new Date().toISOString() })}}"
+      }
+    }
+  ],
+  "connections": {
+    "Manual Trigger": {
+      "main": [[{ "node": "Get Pending Leads", "type": "main", "index": 0 }]]
+    },
+    "Get Pending Leads": {
+      "main": [[{ "node": "Normalize Leads", "type": "main", "index": 0 }]]
+    },
+    "Normalize Leads": {
+      "main": [[{ "node": "Split In Batches", "type": "main", "index": 0 }]]
+    },
+    "Split In Batches": {
+      "main": [[{ "node": "Lock Lead", "type": "main", "index": 0 }]]
+    },
+    "Lock Lead": {
+      "main": [[{ "node": "Lock Successful?", "type": "main", "index": 0 }]]
+    },
+    "Lock Successful?": {
+      "main": [[{ "node": "Hard Rules Validation", "type": "main", "index": 0 }]]
+    },
+    "Hard Rules Validation": {
+      "main": [[{ "node": "Deterministic Scoring", "type": "main", "index": 0 }]]
+    },
+    "Deterministic Scoring": {
+      "main": [[{ "node": "Final Classification", "type": "main", "index": 0 }]]
+    },
+    "Final Classification": {
+      "main": [[{ "node": "Update Lead DB", "type": "main", "index": 0 }]]
+    }
+  }
+}
